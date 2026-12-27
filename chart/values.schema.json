@@ -41,6 +41,26 @@
       "required": ["requestTimeoutSeconds"],
       "additionalProperties": false
     },
+    "nats": {
+      "properties": {
+        "url": {},
+        "user": {},
+        "passwordSecret": {},
+        "passwordSecretKey": {},
+        "tls": {
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "caSecret": {},
+            "caSecretKey": {}
+          },
+          "required": ["enabled"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "tls": {
       "properties": {
         "enabled": {

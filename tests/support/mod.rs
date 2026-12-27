@@ -83,6 +83,13 @@ pub fn cleartext_env() -> Vec<(&'static str, &'static str)> {
         ("LISTEN_TLS_CLIENT_AUTH", "off"),
         ("AUDIT_DB_TLS_ENABLED", "0"),
         ("AUDIT_DB_REQUEST_TIMEOUT_SECONDS", "14"),
+        // THE BROKER HOP, every variable required (ADR-1697). Nothing listens
+        // at this URL: the consumer redials in the background and never blocks
+        // boot, which these suites rely on.
+        ("NATS_URL", "nats://127.0.0.1:1"),
+        ("NATS_USER", "audit"),
+        ("NATS_PASSWORD_FILE", nats_password_file()),
+        ("NATS_TLS_ENABLED", "0"),
         // THE LISTENER'S PROTOCOL LIMITS (ADR-1006): required, no compiled-in
         // default, at the `server.limits` defaults `chart/values.yaml` ships.
         // Without them every case here would be a refused boot.
@@ -95,6 +102,19 @@ pub fn cleartext_env() -> Vec<(&'static str, &'static str)> {
 }
 
 /// One line the binary wrote, and which stream it came from.
+/// A password file for `NATS_PASSWORD_FILE`, written once per test binary and
+/// kept for its life (the binary runs in a mount namespace that still sees
+/// the host's temporary directory).
+pub fn nats_password_file() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let path =
+            std::env::temp_dir().join(format!("yadgar-audit-nats-password-{}", std::process::id()));
+        std::fs::write(&path, "test-password\n").expect("the password file must be written");
+        path.display().to_string()
+    })
+}
+
 enum Line {
     Out(String),
     Err(String),

@@ -462,3 +462,61 @@ KEDA takes a `maxReplicaCount` below its `minReplicaCount` without a word. Equal
       (toJson .Values.autoscaling.maxReplicas) (toJson .Values.autoscaling.minReplicas)) }}
 {{- end }}
 {{- end }}
+
+{{/*
+THE BROKER HOP (plan stage AU6; ADR-1697). `nats` and `nats.tls` are guarded
+with the same `hasKey` then `kindIs "map"` idiom as `auditDb`, and
+`nats.tls.enabled` with the same `hasKey` then `kindIs "bool"` guard: the chart
+renders NATS_TLS_ENABLED from it unconditionally (ADR-0845). Helm deletes a
+key an override nulls, so `nats.tls:` with no value is ABSENT here.
+
+`nats.url`, `nats.user`, `nats.passwordSecret` and `nats.passwordSecretKey`
+are refused when blank: the binary requires every one of them (ADR-0569) and a
+pod without the broker records no authentication event. When TLS is on, the CA
+Secret and its key are required too; neither ships a default.
+*/}}
+{{- $natsMap := and (hasKey .Values "nats") (kindIs "map" .Values.nats) }}
+{{- $natsTlsMap := and $natsMap (hasKey .Values.nats "tls") (kindIs "map" .Values.nats.tls) }}
+{{- if not $natsMap }}
+{{- fail (join "" (list
+      "audit: `nats` is absent from the values or is not a map. `url`, `user`, "
+      "`passwordSecret`, `passwordSecretKey` and `tls` all live under it, and "
+      "the binary requires the broker hop (ADR-1697). Write the block this "
+      "chart's `values.yaml` declares.")) }}
+{{- else }}
+{{- range $key := list "url" "user" "passwordSecret" "passwordSecretKey" }}
+{{- $value := index $.Values.nats $key }}
+{{- if not (and (kindIs "string" $value) $value) }}
+{{- fail (printf (join "" (list
+      "audit: `nats.%s` is absent or empty and must be a non-empty string. The "
+      "binary has no compiled-in default for it (ADR-0569) and refuses to start "
+      "without the broker, which carries every authentication event (ADR-1697)."))
+      $key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if not (and $natsTlsMap (hasKey .Values.nats.tls "enabled")) }}
+{{- fail (join "" (list
+      "audit: `nats.tls.enabled` is absent. ADR-0845 gives this knob no "
+      "compiled-in default: an absent or nulled value is a choice this chart "
+      "cannot make for an adopter. Write `nats.tls.enabled: true` to dial the "
+      "broker over TLS, or `false` to leave it in cleartext.")) }}
+{{- else if not (kindIs "bool" .Values.nats.tls.enabled) }}
+{{- fail (printf (join "" (list
+      "audit: `nats.tls.enabled` must be true or false and is %s (%s). The chart "
+      "renders NATS_TLS_ENABLED from it unconditionally, so a quoted or typed "
+      "value would be misread rather than refused. Write the bare word `true` "
+      "or `false`."))
+      (kindOf .Values.nats.tls.enabled) (toJson .Values.nats.tls.enabled)) }}
+{{- else if .Values.nats.tls.enabled }}
+{{- range $key := list "caSecret" "caSecretKey" }}
+{{- $value := index $.Values.nats.tls $key }}
+{{- if not (and (kindIs "string" $value) $value) }}
+{{- fail (printf (join "" (list
+      "audit: `nats.tls.%s` is absent or empty, and `nats.tls.enabled` is true. "
+      "It names the Secret (or the key inside it) holding the CA the broker's "
+      "certificate is verified against. It ships no default."))
+      $key) }}
+{{- end }}
+{{- end }}
+{{- end }}

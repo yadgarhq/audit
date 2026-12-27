@@ -1,3 +1,12 @@
+{{/*
+  THE CLIENT LEAF IS PRESENTED ON TWO HOPS: audit-db (`auditDb.tls`) and the
+  broker (`nats.tls`, plan stage AU6), as gateway presents one leaf on every hop.
+  So the `client-cert` mount and volume render when a leaf is named and EITHER
+  hop is TLS. Hoisted so the two sites below cannot disagree.
+*/}}
+{{- $clientCert := and (kindIs "map" .Values.auditDb.tls) .Values.auditDb.tls.clientCertSecret -}}
+{{- $natsTls := and (kindIs "map" .Values.nats) (kindIs "map" .Values.nats.tls) .Values.nats.tls.enabled -}}
+{{- $presentsIdentity := and $clientCert (or (and (kindIs "map" .Values.auditDb.tls) .Values.auditDb.tls.enabled) $natsTls) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -278,6 +287,30 @@ spec:
             - name: AUDIT_DB_TLS_DOMAIN
               value: {{ .Values.auditDb.tls.domain | quote }}
             {{- end }}
+            # THE BROKER HOP (plan stage AU6, ADR-1697). Every variable is
+            # required by the binary; `templates/render-checks.yaml` refuses a
+            # blank one at render time, naming the key.
+            - name: NATS_URL
+              value: {{ .Values.nats.url | quote }}
+            - name: NATS_USER
+              value: {{ .Values.nats.user | quote }}
+            - name: NATS_PASSWORD_FILE
+              value: /var/run/secrets/nats/password
+            # RENDERED UNCONDITIONALLY (ADR-0845), as AUDIT_DB_TLS_ENABLED.
+            - name: NATS_TLS_ENABLED
+              value: {{ ternary "1" "0" $natsTls | quote }}
+            {{- if $natsTls }}
+            - name: NATS_TLS_CA_FILE
+              value: /var/run/config/nats-ca/ca.pem
+            {{- if $clientCert }}
+            # THE SAME LEAF the audit-db hop presents. The broker verifies it
+            # (`verify: true`); the account is the password, not the name.
+            - name: NATS_TLS_CLIENT_CERT_FILE
+              value: /var/run/secrets/client-cert/client.crt
+            - name: NATS_TLS_CLIENT_KEY_FILE
+              value: /var/run/secrets/client-cert/client.key
+            {{- end }}
+            {{- end }}
             # THE OTHER DIRECTION: what a caller reaching THIS service gets.
             #
             # RENDERED UNCONDITIONALLY, NEVER BEHIND `tls.enabled` (ADR-0845,
@@ -496,6 +529,16 @@ spec:
             - name: config-shared
               mountPath: /etc/yadgar/config/shared
               readOnly: true
+            # DIRECTORY MOUNTS, never subPath, so a password rotation
+            # (ADR-0924) and a renewed CA reach the files the watcher hashes.
+            - name: nats-password
+              mountPath: /var/run/secrets/nats
+              readOnly: true
+            {{- if $natsTls }}
+            - name: nats-ca
+              mountPath: /var/run/config/nats-ca
+              readOnly: true
+            {{- end }}
             {{- if and (kindIs "map" .Values.auditDb.tls) .Values.auditDb.tls.enabled }}
             # A DIRECTORY MOUNT, never subPath. A subPath mount is a one-time
             # copy that kubelet never refreshes, so the bundle would freeze at
@@ -505,7 +548,7 @@ spec:
               mountPath: /var/run/config/audit-db-ca
               readOnly: true
             {{- end }}
-            {{- if and (kindIs "map" .Values.auditDb.tls) .Values.auditDb.tls.enabled .Values.auditDb.tls.clientCertSecret }}
+            {{- if $presentsIdentity }}
             # A DIRECTORY MOUNT, never subPath — and here the rule is at its most
             # expensive to break. A subPath mount is a one-time copy kubelet
             # never refreshes, so a renewed CLIENT certificate would never reach
@@ -561,7 +604,29 @@ spec:
               - key: {{ required "auditDb.tls.caSecretKey names the key inside auditDb.tls.caSecret that holds the CA bundle and must be set whenever auditDb.tls.enabled is; see the chart's values.yaml" .Values.auditDb.tls.caSecretKey | quote }}
                 path: ca.pem
         {{- end }}
-        {{- if and (kindIs "map" .Values.auditDb.tls) .Values.auditDb.tls.enabled .Values.auditDb.tls.clientCertSecret }}
+        - name: nats-password
+          secret:
+            secretName: {{ .Values.nats.passwordSecret }}
+            # OPTIONAL for the reason the CA volumes give: a missing Secret is
+            # an empty directory, and the binary exits naming
+            # NATS_PASSWORD_FILE rather than the pod waiting in
+            # ContainerCreating on a volume event.
+            optional: true
+            items:
+              - key: {{ .Values.nats.passwordSecretKey | quote }}
+                path: password
+        {{- if $natsTls }}
+        - name: nats-ca
+          secret:
+            secretName: {{ .Values.nats.tls.caSecret }}
+            optional: true
+            # ONE KEY: the broker's serving Secret also holds its private key,
+            # which this pod must never mount.
+            items:
+              - key: {{ .Values.nats.tls.caSecretKey | quote }}
+                path: ca.pem
+        {{- end }}
+        {{- if $presentsIdentity }}
         - name: client-cert
           secret:
             secretName: {{ .Values.auditDb.tls.clientCertSecret }}

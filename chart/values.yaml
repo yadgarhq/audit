@@ -49,7 +49,8 @@ auditDb:
   # The TRANSPORT to that twin. Every server in the estate serves TLS (ledger
   # 1294), and `enabled` below ships no default (ADR-0845): each deployment
   # states whether this hop uses it. With `true`, a bearer token and
-  # every audit body are encrypted and the twin's certificate is verified.
+  # every authentication event are encrypted and the twin's certificate is
+  # verified.
   # With `false`, they cross the pod network in the open.
   #
   # PATHS AND A FLAG, NEVER AN ISSUER-SPECIFIC RESOURCE (D80). The chart names a
@@ -167,6 +168,34 @@ auditDb:
     # without it. Both keys are selected by name, so nothing else in the Secret
     # travels with them.
     clientKeySecretKey: tls.key
+# THE BROKER (D22, ADR-1697): how `audit` receives authentication events.
+# iam's relay sends each event as a core NATS request on
+# `yadgar.audit.auth.record`, and `audit` replies only after audit-db stored
+# it. `platform` owns the broker and the account (AU3, #844): user `audit`,
+# subscribe allow that one subject, publish deny `>` with `allow_responses`.
+#
+# EVERY KEY BELOW IS REQUIRED. The binary has no compiled-in default for any
+# of them (ADR-0569) and refuses to start without the broker, because a
+# deployment that cannot reach it records nothing. A value nulled or blanked
+# by an override refuses the render naming the key.
+nats:
+  url: nats://nats:4222
+  # The broker account this service authenticates as. `platform`'s
+  # `authorization.users` names it `audit`.
+  user: audit
+  # The Secret `platform`'s bootstrap Job mints for that account, and the key
+  # inside it. Mounted as a DIRECTORY at /var/run/secrets/nats, never with
+  # `subPath`, so a rotation (ADR-0924) reaches the file and the watcher
+  # (ADR-0523) restarts the pod onto the new password.
+  passwordSecret: nats-auth-audit
+  passwordSecretKey: password
+  # `tls` IS NOT WRITTEN HERE. `nats.tls.enabled` has NO DEFAULT (ADR-0845),
+  # as `auditDb.tls.enabled`: each deployment states it. The broker serves
+  # TLS with `verify: true`, so `true` also presents the client leaf in
+  # `auditDb.tls.clientCertSecret` (one leaf per pod, as the gateway does).
+  # `nats.tls.caSecret` and `nats.tls.caSecretKey` ship no default either:
+  # they are required whenever `enabled` is true. `chart/ci/values.yaml`
+  # states all three.
 
 # The TRANSPORT THIS SERVICE SERVES, which is the other half of `auditDb.tls`
 # above: that one encrypts the hop this pod DIALS, this one encrypts the hop the

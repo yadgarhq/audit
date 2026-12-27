@@ -2,9 +2,9 @@
 # packages at the tag in PROTO_VERSION; CI runs the same export and fails on any
 # difference.
 #
-# THE AUDIT VENDORS ONLY yadgar/common/v1, and generates nothing from it: it
-# has no build.rs. The file is here for two reasons. It is the line a module
-# extends with its own package (then copy build.rs from yadgarhq/task or
-# task-db). And the shared CI installs protoc only when PROTO_VERSION exists,
-# while yadgar-telemetry's build script needs protoc.
+# `yadgar/audit/v1` holds `AuthEvent` and the `AuditDbService` client this
+# service calls (audit-db); `yadgar/auditapi/v1` holds the `AuditService` this
+# service serves to the gateway. `build.rs` generates both.
 yadgar/common/v1
+yadgar/audit/v1
+yadgar/auditapi/v1
