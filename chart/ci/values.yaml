@@ -34,3 +34,10 @@ tls:
 auditDb:
   tls:
     enabled: true
+# The broker hop (plan stage AU6): `nats.tls.enabled` has no default
+# (ADR-0845), and the CA Secret and its key ship none either.
+nats:
+  tls:
+    enabled: true
+    caSecret: nats-tls
+    caSecretKey: ca.crt

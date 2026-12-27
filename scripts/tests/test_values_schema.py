@@ -83,6 +83,11 @@ EXTRAS = (
     "networkPolicy.scrapeFrom.namespace",
     "tls.clientCaSecret",
     "tls.clientCaSecretKey",
+    # Stage AU6: the broker's CA Secret and its key ship no default and are
+    # required (by `templates/render-checks.yaml`) only when `nats.tls.enabled`
+    # is true.
+    "nats.tls.caSecret",
+    "nats.tls.caSecretKey",
 )
 
 # `values.yaml` paths where the schema stops descending and declares the whole
@@ -109,8 +114,8 @@ OPEN_VALUES_PATHS = ("resources", "rollingUpdate")
 # (ADR-0847), because a schema `type: string` or `enum` would pre-empt the
 # named refusal a bare `off` needs — YAML reads it as `false` (coordinator
 # convention item 1). BOOLEAN_SWITCHES is the typed subset.
-REQUIRED_NO_DEFAULT = ("tls.enabled", "auditDb.tls.enabled", "tls.clientAuth")
-BOOLEAN_SWITCHES = ("tls.enabled", "auditDb.tls.enabled")
+REQUIRED_NO_DEFAULT = ("tls.enabled", "auditDb.tls.enabled", "tls.clientAuth", "nats.tls.enabled")
+BOOLEAN_SWITCHES = ("tls.enabled", "auditDb.tls.enabled", "nats.tls.enabled")
 
 # THE TYPED, BOUNDED, REQUIRED LEAVES THAT DO SHIP A DEFAULT. Each is
 # `type: integer` with a `minimum` and `maximum`, and its parent lists it under

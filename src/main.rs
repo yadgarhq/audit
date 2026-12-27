@@ -58,6 +58,7 @@
 //! Dialling or listening in cleartext instead is the silent downgrade this whole
 //! change exists to remove, so there is no path here that does it.
 
+use yadgar_audit::nats::Broker;
 use yadgar_audit::rotate;
 use yadgar_audit::serve;
 use yadgar_audit::upstream::{self, UpstreamTls, AUDIT_DB};
@@ -213,6 +214,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // refuses the boot naming the variable and `auditDb.requestTimeoutSeconds`.
     let request_timeout = upstream::request_timeout_from_env().map_err(|e| e.to_string())?;
 
+    // THE BROKER HOP (ADR-1697): read and checked here, every variable
+    // required, before the watch set takes its baseline.
+    let broker = Broker::from_env()?;
+
     // STEP 2A OF THE ROTATION-KNOB CUT-OVER (ADR-0569, ADR-0570). The document
     // `yadgarhq/config` renders into the `shared` ConfigMap, mounted at
     // `/etc/yadgar/config/shared/shared.yaml`. There is no compiled-in default
@@ -241,7 +246,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // test spawned this binary then, so deleting either compiled and passed
     // everything. The list lives in `rotate::watch_set` now and
     // `tests/assembly.rs` calls it.
-    let watch_inputs = rotate::watch_set(tls.as_ref(), db_tls.as_ref(), &config);
+    let watch_inputs = rotate::watch_set(tls.as_ref(), db_tls.as_ref(), &broker, &config);
 
     // READ FROM THE SAME DOCUMENT THE WATCH SET JUST JOINED, whether or not any
     // TLS is configured. A value the document names and this binary cannot use
@@ -266,7 +271,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "connected to audit-db"
     );
 
-    boot::serve_until_drained(server, tls, channel, watch_inputs, schedule).await
+    let hops = boot::Hops {
+        channel,
+        request_timeout,
+        broker,
+    };
+    boot::serve_until_drained(server, tls, hops, watch_inputs, schedule).await
 }
 
 #[cfg(test)]

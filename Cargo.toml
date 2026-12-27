@@ -41,7 +41,7 @@ tonic = { version = "0.14", default-features = false, features = [
 # `ServerTls` now — the one implementation of server TLS and client-certificate
 # verification six servers adopt — so this repository's own copy is deleted.
 # Same tonic major and the same `tls-ring` provider this manifest names above.
-yadgar-lifecycle = { git = "https://github.com/yadgarhq/lifecycle.git", tag = "v0.5.0", features = [
+yadgar-lifecycle = { git = "https://github.com/yadgarhq/lifecycle.git", tag = "v0.5.3", features = [
   "serve-tls",
 ] }
 # The shared instrumentation seam (D67). Pinned by release tag, like every other
@@ -50,8 +50,39 @@ yadgar-lifecycle = { git = "https://github.com/yadgarhq/lifecycle.git", tag = "v
 # Client-side balancing, shared rather than copied. This began life as
 # src/balance.rs here; the gateway needed the identical logic and the invariant
 # is that anything every service needs is implemented once.
-yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.3.0" }
+yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.3.2" }
 yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v0.3.0", features = ["grpc"] }
+# The generated `yadgar.audit.v1` client (audit-db) and `yadgar.auditapi.v1`
+# server (this service). In tonic 0.14 the prost codegen moved to tonic-prost.
+tonic-prost = "0.14"
+prost = "0.14"
+prost-types = "0.14"
+# THE BROKER (D22, ADR-1697): the consumer of `yadgar.audit.auth.record`. The
+# SAME version and the SAME feature list as gateway's copy, which is the code
+# `src/nats/` is copied from. `websockets` is dropped for the reason gateway
+# gives (RUSTSEC-2026-0381 on tokio-websockets' webpki-roots); `async-nats`
+# reaches rustls through ring, so no aws-lc-rs joins the musl build (D63).
+async-nats = { version = "0.53", default-features = false, features = [
+  "server_2_10",
+  "server_2_11",
+  "server_2_12",
+  "server_2_14",
+  "service",
+  "ring",
+  "jetstream",
+  "nkeys",
+  "crypto",
+  "object-store",
+  "kv",
+  "nuid",
+] }
+# `yadgar_audit_auth_refused_total`, a signal of this service alone, so it goes
+# through the facade and not through the shared telemetry seam. Already in
+# the tree by way of yadgar-telemetry.
+metrics = "0.25"
+# `StreamExt::next` on the subscription in `src/consume.rs`. Already in the
+# tree by way of tonic.
+tokio-stream = "0.1"
 tokio = { version = "1", features = [
   "macros",
   "rt-multi-thread",
@@ -64,6 +95,9 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
+[build-dependencies]
+tonic-prost-build = "0.14"
+
 [dev-dependencies]
 tokio = { version = "1", features = [
   "macros",
@@ -73,11 +107,10 @@ tokio = { version = "1", features = [
   "time",
   "io-util",
 ] }
-# `with_local_recorder`, beside `metrics-util`'s `DebuggingRecorder`: the only
-# way `tests/assembly.rs` can assert that the gauge this service publishes
-# carries `service = "audit"`. The FACADE only, and a dev-dependency now — the
-# binary installs the exporter and `yadgar-lifecycle` owns the gauge.
-metrics = "0.25"
+# `with_local_recorder` (from the `metrics` facade, a normal dependency now),
+# beside `metrics-util`'s `DebuggingRecorder`: how `tests/assembly.rs` asserts
+# the gauge's `service = "audit"` label and `tests/consume.rs` reads
+# `yadgar_audit_auth_refused_total`.
 metrics-util = { version = "0.21", features = ["debugging"] }
 # `tests/service.rs` serves a scripted AuditDbService on loopback and points the
 # real handlers at it, so the codec, the trailers and the Status round-trip are

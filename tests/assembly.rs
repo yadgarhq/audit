@@ -6,7 +6,7 @@
 //! watch, that an identical-bytes swap does not, that an unreadable mount is
 //! survived, that the leaf rather than the issuer is what the gauge reports.
 //! None of that is repeated here. What is here is the claim only this repository
-//! can make: **a `audit` configured this way reads exactly these files, so
+//! can make: **an `audit` configured this way reads exactly these files, so
 //! exactly these files are watched.**
 //!
 //! **THE MUTANT THIS FILE EXISTS TO KILL.** The watch set used to be two builder
@@ -33,6 +33,7 @@ use rcgen::{
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
 
+use yadgar_audit::nats::Broker;
 use yadgar_audit::rotate::{
     self, Configuration, Presented, CERTIFICATE_NOT_AFTER, WATCHED_FILES_UNREADABLE,
 };
@@ -101,6 +102,7 @@ fn generation(san: &str) -> Generation {
             format!("{}{}", client_leaf.pem(), ca.pem()),
         ),
         ("client-key.pem".to_string(), client_key.serialize_pem()),
+        ("nats-password".to_string(), "broker-password\n".to_string()),
     ]
 }
 
@@ -278,11 +280,12 @@ fn a_verifying_listener_watches_its_client_ca_and_off_does_not() {
     for mode in ["optional", "required"] {
         let listener = listener_with(&mount, mode, Some("ca.pem"));
         assert_eq!(
-            rotate::watch_set(Some(&listener), None, &config).watched(),
+            rotate::watch_set(Some(&listener), None, &broker(&mount), &config).watched(),
             vec![
                 mount.path("tls.pem").as_path(),
                 mount.path("tls-key.pem").as_path(),
                 mount.path("ca.pem").as_path(),
+                mount.path("nats-password").as_path(),
                 config.path(),
             ],
             "a verifying listener reads its leaf, its key and the client CA bundle"
@@ -291,14 +294,96 @@ fn a_verifying_listener_watches_its_client_ca_and_off_does_not() {
 
     let off = listener_with(&mount, "off", Some("ca.pem"));
     assert_eq!(
-        rotate::watch_set(Some(&off), None, &config).watched(),
+        rotate::watch_set(Some(&off), None, &broker(&mount), &config).watched(),
         vec![
             mount.path("tls.pem").as_path(),
             mount.path("tls-key.pem").as_path(),
+            mount.path("nats-password").as_path(),
             config.path(),
         ],
         "an `off` listener does not read the client CA, so it does not watch it"
     );
+}
+
+/// The broker hop in cleartext: the password file alone.
+fn broker(mount: &Mount) -> Broker {
+    broker_with(mount, false)
+}
+
+/// The broker hop as `main` reads it; over TLS it presents the client leaf.
+fn broker_with(mount: &Mount, tls: bool) -> Broker {
+    let mut vars = vec![
+        ("NATS_URL", "nats://nats:4222".to_string()),
+        ("NATS_USER", "audit".to_string()),
+        (
+            "NATS_PASSWORD_FILE",
+            mount.path("nats-password").display().to_string(),
+        ),
+        ("NATS_TLS_ENABLED", if tls { "1" } else { "0" }.to_string()),
+    ];
+    if tls {
+        vars.push((
+            "NATS_TLS_CA_FILE",
+            mount.path("ca.pem").display().to_string(),
+        ));
+        vars.push((
+            "NATS_TLS_CLIENT_CERT_FILE",
+            mount.path("client.pem").display().to_string(),
+        ));
+        vars.push((
+            "NATS_TLS_CLIENT_KEY_FILE",
+            mount.path("client-key.pem").display().to_string(),
+        ));
+    }
+    Broker::from_lookup(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()))
+        .expect("a complete broker configuration")
+}
+
+/// THE BROKER HOP JOINS THE WATCH SET (ADR-0523): the password a rotation
+/// rewrites (ADR-0924) and, over TLS, the bundle and the client leaf and key.
+#[test]
+fn the_broker_hop_watches_its_password_and_its_tls_files() {
+    let mount = Mount::new(&generation("audit"));
+    let config = configuration("tlsRotation:\n  pollSeconds: 17\n  splayMaxSeconds: 941\n");
+    assert_eq!(
+        rotate::watch_set(None, None, &broker_with(&mount, true), &config).watched(),
+        vec![
+            mount.path("nats-password").as_path(),
+            mount.path("ca.pem").as_path(),
+            mount.path("client.pem").as_path(),
+            mount.path("client-key.pem").as_path(),
+            config.path(),
+        ]
+    );
+}
+
+/// THE CRATE HOLDS NO STORE (D4; plan stage AU6, criterion 8): `cargo tree`
+/// shows no `sqlx` and no `yadgar-store`, and it does show the crates this
+/// service does use, so an empty tree cannot pass.
+#[test]
+fn the_dependency_tree_holds_no_sqlx_and_no_store() {
+    let out = std::process::Command::new(env!("CARGO"))
+        .args(["tree", "--edges", "all", "--prefix", "none"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo tree runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tree = String::from_utf8_lossy(&out.stdout);
+    assert!(tree.contains("async-nats v"), "the tree is real:\n{tree}");
+    assert!(tree.contains("yadgar-dial v"), "the tree is real:\n{tree}");
+    for crate_name in ["sqlx", "yadgar-store"] {
+        assert!(
+            !tree
+                .lines()
+                .any(|l| l.starts_with(&format!("{crate_name} v"))
+                    || l.starts_with(&format!("{crate_name}-"))),
+            "{crate_name} is in the tree:\n{tree}"
+        );
+    }
 }
 
 /// How `audit-db` is verified, and who this service says it is on that hop.
@@ -343,6 +428,7 @@ fn the_watch_set_holds_every_file_this_deployment_configured() {
         rotate::watch_set(
             Some(&listener_tls(&mount)),
             Some(&upstream_tls(&mount)),
+            &broker(&mount),
             &config
         )
         .watched(),
@@ -352,12 +438,13 @@ fn the_watch_set_holds_every_file_this_deployment_configured() {
             mount.path("ca.pem").as_path(),
             mount.path("client.pem").as_path(),
             mount.path("client-key.pem").as_path(),
+            mount.path("nats-password").as_path(),
             config.path(),
         ],
-        "a fully configured `audit` reads six files at boot: the listener's leaf and its \
+        "a fully configured `audit` reads seven files at boot: the listener's leaf and its \
          key, the bundle `audit-db` is verified against, the client identity presented on \
-         that hop (ADR-0516), and the mounted configuration document every service now \
-         watches (step 2a)"
+         that hop (ADR-0516), the broker password (ADR-0924), and the mounted configuration \
+         document every service now watches (step 2a)"
     );
 }
 
@@ -374,6 +461,7 @@ fn each_certificate_is_reported_as_the_one_it_is() {
     let inputs = rotate::watch_set(
         Some(&listener_tls(&mount)),
         Some(&upstream_tls(&mount)),
+        &broker(&mount),
         &config,
     );
 
@@ -400,17 +488,18 @@ fn each_configured_half_contributes_on_its_own() {
     let config = configuration("tlsRotation:\n  pollSeconds: 17\n  splayMaxSeconds: 941\n");
 
     assert_eq!(
-        rotate::watch_set(None, None, &config).watched(),
-        vec![config.path()],
+        rotate::watch_set(None, None, &broker(&mount), &config).watched(),
+        vec![mount.path("nats-password").as_path(), config.path()],
         "with neither TLS setting configured, the mounted configuration document is the \
          only thing watched — it is unconditional, unlike the TLS material either side of it"
     );
 
     assert_eq!(
-        rotate::watch_set(Some(&listener_tls(&mount)), None, &config).watched(),
+        rotate::watch_set(Some(&listener_tls(&mount)), None, &broker(&mount), &config).watched(),
         vec![
             mount.path("tls.pem").as_path(),
             mount.path("tls-key.pem").as_path(),
+            mount.path("nats-password").as_path(),
             config.path(),
         ],
         "a listener reads its certificate and the key belonging to it, plus the mounted \
@@ -432,18 +521,23 @@ fn each_configured_half_contributes_on_its_own() {
     .expect("a complete configuration")
     .expect("the flag is set");
     assert_eq!(
-        rotate::watch_set(None, Some(&server_only), &config).watched(),
-        vec![mount.path("ca.pem").as_path(), config.path()],
+        rotate::watch_set(None, Some(&server_only), &broker(&mount), &config).watched(),
+        vec![
+            mount.path("ca.pem").as_path(),
+            mount.path("nats-password").as_path(),
+            config.path(),
+        ],
         "an encrypted hop with no identity watches the bundle, the mounted document, and \
          nothing else"
     );
 
     assert_eq!(
-        rotate::watch_set(None, Some(&upstream_tls(&mount)), &config).watched(),
+        rotate::watch_set(None, Some(&upstream_tls(&mount)), &broker(&mount), &config).watched(),
         vec![
             mount.path("ca.pem").as_path(),
             mount.path("client.pem").as_path(),
             mount.path("client-key.pem").as_path(),
+            mount.path("nats-password").as_path(),
             config.path(),
         ],
         "the client certificate and its key both join the set, and the mounted document \
@@ -469,6 +563,7 @@ fn the_gauge_names_this_service_and_each_certificate_it_holds() {
         rotate::watch_set(
             Some(&listener_tls(&mount)),
             Some(&upstream_tls(&mount)),
+            &broker(&mount),
             &config,
         )
         .export_not_after()
@@ -555,6 +650,7 @@ fn the_unreadable_gauge_carries_this_service_and_is_published_at_zero_too() {
     let inputs = rotate::watch_set(
         Some(&listener_tls(&mount)),
         Some(&upstream_tls(&mount)),
+        &broker(&mount),
         &config,
     );
 

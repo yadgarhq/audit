@@ -52,6 +52,7 @@ pub use yadgar_lifecycle::rotate::{
     CERTIFICATE_NOT_AFTER, WATCHED_FILES_UNREADABLE,
 };
 
+use crate::nats::Broker;
 use crate::upstream::UpstreamTls;
 use yadgar_lifecycle::serve_tls::ServerTls;
 
@@ -94,6 +95,23 @@ impl Material for UpstreamTls {
     }
 }
 
+/// The broker hop's files: the password this service presents, and, when the
+/// hop is TLS, the CA bundle and the client leaf and key (`NATS_TLS_*`).
+///
+/// **THE PASSWORD IS THE MEMBER A ROTATION CHANGES MOST.** The platform's
+/// bootstrap Job rewrites `nats-auth-audit` on a password rotation (ADR-0924)
+/// and the broker restarts with the new one. A process that read the old
+/// password once would be refused on its next reconnect and stay refused.
+impl Material for Broker {
+    fn files(&self) -> Vec<File<'_>> {
+        let mut files = vec![File::read(self.password_file())];
+        if let Some(tls) = self.tls() {
+            files.extend(tls.files());
+        }
+        files
+    }
+}
+
 /// Everything this deployment read at boot, hashed as it was read.
 ///
 /// **THE LIST IS THE ASSERTION.** A service lists what it HAS. TLS is opt-in at
@@ -122,7 +140,8 @@ impl Material for UpstreamTls {
 pub fn watch_set(
     listener: Option<&ServerTls>,
     upstream: Option<&UpstreamTls>,
+    broker: &Broker,
     config: &Configuration,
 ) -> Inputs {
-    Inputs::of(SERVICE, &[&listener, &upstream, config])
+    Inputs::of(SERVICE, &[&listener, &upstream, broker, config])
 }

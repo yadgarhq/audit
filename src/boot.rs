@@ -18,8 +18,12 @@
 use std::net::SocketAddr;
 
 use tonic::transport::{Channel, Server};
+use yadgar_audit::consume::{Recorder, REFUSED};
+use yadgar_audit::nats::{self, Broker};
+use yadgar_audit::pb::yadgar::auditapi::v1::audit_service_server::AuditServiceServer;
 use yadgar_audit::rotate::{self, Inputs, Schedule};
 use yadgar_audit::serve::{ClientAuth, ServerTls};
+use yadgar_audit::service::Audit;
 use yadgar_lifecycle::{drain_within, shutdown, Drain, DRAIN_BUDGET};
 
 use crate::{env_required, refusal};
@@ -56,13 +60,26 @@ pub fn install_logging() {
 /// sequence they were always at, rather than moving up beside the others: a
 /// deployment with a bad `METRICS_LISTEN` must still be refused where it was
 /// refused before.
+/// The two hops this service dials: the audit-db channel and its ceiling, and
+/// the broker. Read and checked in `main`.
+pub struct Hops {
+    pub channel: Channel,
+    pub request_timeout: std::time::Duration,
+    pub broker: Broker,
+}
+
 pub async fn serve_until_drained(
     mut server: Server,
     tls: Option<ServerTls>,
-    channel: Channel,
+    hops: Hops,
     watch_inputs: Inputs,
     schedule: Schedule,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let Hops {
+        channel,
+        request_timeout,
+        broker,
+    } = hops;
     // The BINARY installs the exporter, never the library — a library that
     // installs one picks the backend for every service linking it. A failure here
     // is logged and ignored: a service that cannot export metrics should still
@@ -109,12 +126,27 @@ pub async fn serve_until_drained(
     // and a budget's clock must start when shutdown is REQUESTED. A `timeout`
     // around the serving future itself would bound the server's whole life
     // instead, and end the process one budget after boot, on every boot.
-    // THE MODULE'S SERVICES GO HERE. The audit serves no RPC: it has no
-    // proto yet. Add each generated server to `routes` (for example
-    // `routes.add_service(FooServiceServer::new(Foo::new(channel)))`) and hand
-    // it `channel`, the balanced channel to the `-db` twin. Until then the
-    // channel is held for the life of the server and dropped after the drain.
-    let routes = tonic::service::Routes::default();
+    // THE TWO SURFACES (plan stage AU6). `AuditService` for the gateway's
+    // `/admin/auth-events`, and the broker consumer of
+    // `yadgar.audit.auth.record`. Both reach audit-db over the ONE balanced
+    // channel.
+    //
+    // THE CONSUMER IS SPAWNED AFTER THE LISTENER IS CONFIGURED and does not
+    // block boot: a broker that is down delays events, which wait in iam's
+    // outbox, never the gRPC listener. It is not drained on SIGTERM. A request
+    // cut off mid-store has had no reply, so the relay sends it again and
+    // audit-db answers the replay OK (ADR-1697).
+    let routes = tonic::service::Routes::new(AuditServiceServer::new(Audit::new(
+        channel.clone(),
+        request_timeout,
+    )));
+    // PUBLISHED AT ZERO, so the series exists before the first refusal and an
+    // alert on its rate has a baseline (P10).
+    metrics::counter!(REFUSED).absolute(0);
+    let consumer = tokio::spawn(nats::run(
+        broker,
+        Recorder::new(channel.clone(), request_timeout),
+    ));
 
     let (ask_to_stop, stop_requested) = tokio::sync::oneshot::channel();
     let serving = tokio::spawn(server.add_routes(routes).serve_with_shutdown(addr, async {
@@ -148,6 +180,7 @@ pub async fn serve_until_drained(
         ),
     }
 
+    consumer.abort();
     drop(channel);
     Ok(())
 }

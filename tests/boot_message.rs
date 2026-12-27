@@ -239,3 +239,64 @@ fn an_absent_server_limit_is_refused_naming_the_variable_and_the_chart_key() {
         );
     }
 }
+
+/// Plan stage AU6, criterion 9: `AUDIT_DB_HOST` or `AUDIT_DB_PORT` unset
+/// refuses the boot naming it. Read before `shared.yaml`, so no mount
+/// namespace.
+#[test]
+fn an_unset_db_host_or_port_names_the_variable() {
+    for var in ["AUDIT_DB_HOST", "AUDIT_DB_PORT"] {
+        let mut vars = cleartext_env();
+        vars.retain(|(k, _)| *k != var);
+        let line = refusal_without_mounts(&vars);
+        assert!(
+            line.contains(&format!("{var} is NOT SET")),
+            "{var}: the refusal must name the variable: {line}"
+        );
+    }
+}
+
+/// THE BROKER HOP IS REQUIRED (ADR-1697): each of its variables, unset,
+/// refuses the boot naming the variable and the chart value that renders it.
+/// Read before `shared.yaml`, so no mount namespace.
+#[test]
+fn an_unset_broker_variable_names_the_variable_and_the_chart_key() {
+    for (var, chart) in [
+        ("NATS_URL", "nats.url"),
+        ("NATS_TLS_ENABLED", "nats.tls.enabled"),
+        ("NATS_USER", "nats.user"),
+        ("NATS_PASSWORD_FILE", "nats.passwordSecret"),
+    ] {
+        let mut vars = cleartext_env();
+        vars.retain(|(k, _)| *k != var);
+        let line = refusal_without_mounts(&vars);
+        assert!(
+            line.contains(var),
+            "{var}: the refusal must name it: {line}"
+        );
+        assert!(
+            line.contains(&format!("`{chart}`")),
+            "{var}: the refusal must name the chart value {chart}: {line}"
+        );
+    }
+}
+
+/// An empty password file is not a password.
+#[test]
+fn an_empty_broker_password_file_is_refused() {
+    let path = std::env::temp_dir().join(format!(
+        "yadgar-audit-empty-password-{}",
+        std::process::id()
+    ));
+    std::fs::write(&path, "\n").unwrap();
+    let file = path.display().to_string();
+    let mut vars = cleartext_env();
+    vars.retain(|(k, _)| *k != "NATS_PASSWORD_FILE");
+    vars.push(("NATS_PASSWORD_FILE", &file));
+    let line = refusal_without_mounts(&vars);
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        line.contains("NATS_PASSWORD_FILE") && line.contains("empty"),
+        "{line}"
+    );
+}
