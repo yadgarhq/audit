@@ -1,115 +1,34 @@
 # audit
 
-**This is `yadgarhq/module-template`, a GitHub template repository.** It holds
-the audit of a stateless **logic module**: boot, required knobs, serving TLS,
-the drain on SIGTERM, the certificate rotation watch, the lazy dial to its
-`-db` twin, and a chart that renders. It holds no domain code and serves no
-RPC. Its twin, the audit of a `-db`, is
-[`yadgarhq/module-template-db`](https://github.com/yadgarhq/module-template-db).
-It is copied from `yadgarhq/task`, with task's domain code removed (ADR-1617).
+**`audit` is the audit module's logic service: it holds the business rules and
+no store (D4).** Its twin [`yadgarhq/audit-db`](https://github.com/yadgarhq/audit-db)
+is the only writer of the audit store, and `audit` reaches it only over gRPC.
+The repository was created from
+[`yadgarhq/module-template`](https://github.com/yadgarhq/module-template)
+(ADR-1617), and the template token was renamed in `audit#1`. The plan is
+`plans/the-audit-module.md` in [`yadgarhq/docs`](https://github.com/yadgarhq/docs).
+Other decisions there: D4 (the twin split), D22 (the broker), D23 (client-side
+balancing), D70 (how the protos get here).
 
-Decisions in [`yadgarhq/docs`](https://github.com/yadgarhq/docs): D4 (the twin
-split), D23 (client-side balancing), D70 (how the protos get here).
+It does two things:
 
-## Create a module from this template
+- **It consumes authentication events from NATS.** iam's relay sends each event
+  as a core NATS request on `yadgar.audit.auth.record`. Every replica joins the
+  queue group `audit`, so one replica receives each request. `audit` calls
+  `audit-db` `RecordAuthEvent` once, with the event unchanged, and replies only
+  when `audit-db` answered OK. The reply is the acknowledgement: iam deletes
+  its outbox row on the reply, so no reply means redelivery (ADR-1697). A
+  payload that does not decode, an `INVALID_ARGUMENT` and a
+  `FAILED_PRECONDITION` from `audit-db` are refusals that no retry can change.
+  Each one adds 1 to a counter and gets no reply. Every other failure is
+  transient and is not counted.
+- **It serves `AuditService/ListAuthEvents` over gRPC.** The gateway calls it
+  for `/admin/auth-events`. The handler admits one caller: the client
+  certificate must carry the common name `gateway-caller`, and a call with no
+  name is refused (fail closed). It checks the bounds of the request, makes one
+  `audit-db` call, and passes the answer or the error code through.
 
-The estate's modules come in twins (D4). A logic module comes from
-[`yadgarhq/module-template`](https://github.com/yadgarhq/module-template), and
-its `-db` comes from
-[`yadgarhq/module-template-db`](https://github.com/yadgarhq/module-template-db)
-(ADR-1617). A logic module with no store (for example `llm`) uses only the
-first template.
-
-### 1. Create the repositories
-
-```bash
-gh repo create yadgarhq/<module>    --public --template yadgarhq/module-template
-gh repo create yadgarhq/<module>-db --public --template yadgarhq/module-template-db
-```
-
-Clone each one into `/tmp`, then install its hooks before the first edit:
-
-```bash
-git clone git@github.com:yadgarhq/<module>.git /tmp/<module> && cd /tmp/<module>
-pre-commit install --install-hooks
-```
-
-### 2. Rename the audit token
-
-The word `audit` is the placeholder for the module name. It occurs in
-five spellings. Set each spelling of the new name, then run the block in the
-repository root. The block applies the replacements in this order, because
-`audit` is part of every other spelling.
-
-| token     | meaning                                        | example for `agent-prompt` |
-| --------- | ---------------------------------------------- | -------------------------- |
-| `auditDb` | the chart key of the `-db` twin (camel case)   | `agentPromptDb`            |
-| `AuditDb` | a Rust type or proto service name (Pascal)     | `AgentPromptDb`            |
-| `AUDIT`   | an environment variable prefix                 | `AGENT_PROMPT`             |
-| `audit_`  | a Rust identifier, crate path or database name | `agent_prompt_`            |
-| `audit`   | the module, crate, chart and Service name      | `agent-prompt`             |
-
-```bash
-kebab=agent-prompt snake=agent_prompt upper=AGENT_PROMPT camel=agentPrompt pascal=AgentPrompt
-git ls-files -z | xargs -0 sed -i \
-  -e "s/auditDb/${camel}Db/g" -e "s/AuditDb/${pascal}Db/g" \
-  -e "s/AUDIT/${upper}/g" \
-  -e "s/audit_/${snake}_/g" -e "s/_audit/_${snake}/g" \
-  -e "s/audit/${kebab}/g"
-git ls-files | grep -ci audit   # expect 0 file names
-git grep -ci audit               # expect no output
-```
-
-Then make the tree green again:
-
-```bash
-cargo fmt
-cargo build          # rewrites the package name in Cargo.lock
-cargo test --all-features   # a -db needs YADGAR_TEST_DSN (see "Local development")
-pre-commit run --all-files || pre-commit run --all-files   # prettier re-aligns tables
-```
-
-### 3. Make it the module's own
-
-- Replace this section and the title of this README with the module's purpose.
-- Set the `description` in `Cargo.toml` and `chart/Chart.yaml`.
-- Add the module's proto. Add its package to `PROTO_PATHS` and run
-  `make proto`, then copy `build.rs` and the `pb` module in `src/lib.rs` from
-  `yadgarhq/task` (or `task-db`). Keep `PROTO_VERSION`: the shared CI installs
-  `protoc` only when it exists, and `yadgar-telemetry` needs `protoc` to build.
-- Add the service. The places are marked `THE MODULE'S SERVICES GO HERE`
-  (`src/boot.rs` in a logic module, `src/main.rs` in a `-db`). In a `-db`,
-  add the first migration in `src/schema.rs`.
-
-### 4. Commit, then protect the repository
-
-An empty repository has no base for a pull request. So the first commit goes
-straight to `main`, signed and through the hooks (never `--no-verify`), before
-the rulesets exist. Every later change goes through a pull request.
-
-After the first push:
-
-- **Settings.** Squash merge only, title `PR_TITLE`, message `PR_BODY`, and
-  delete the branch on merge, as `yadgarhq/task` has them.
-- **Rulesets.** Copy `main` and `release-tags` from `yadgarhq/task` (they are
-  the same in every module repository, ADR-0996). `main` requires the check
-  `ci / passed`, which is the name of the `ci` job in `.github/workflows/ci.yaml`.
-- **Topics.** `yadgar-class-service` sets the hook class and opts the
-  repository in to releases: the next merge to `main` cuts `v0.1.0` and
-  publishes the image and chart. Set it when the module is ready to release.
-  `yadgar-deployable` wires the module into the estate; set it with the chart
-  and argocd wiring.
-- **Wiring.** Pin the chart in the parent chart `yadgarhq/chart`, add the
-  module to `yadgarhq/argocd`, and classify the new chart knobs (ADR-0705).
-- **Confirmation.** A new module needs the ADR-0574 confirmation first.
-
-### Keeping this template current
-
-The template repositories carry no class topic, so they never release. A
-consequence is that the actions fan-out and the sweep do not move their
-`yadgarhq/actions` hook rev; a person moves it in a pull request. ADR-1617's
-revisit trigger is a module that fails CI on creation because the template
-drifted.
+Neither path logs or records the address, the user id or the event id (D72).
 
 ## It holds no store, and that absence is the design
 
@@ -237,7 +156,8 @@ make the process read them again (ADR-0523).
 
 So `rotate` hashes the files `main` opened, one digest per file, as each is read:
 the serving certificate, its key, the CA bundle `audit-db` is verified against, and
-the client certificate and key this service presents to `audit-db` (ADR-0516).
+the client certificate and key this service presents to `audit-db` (ADR-0516),
+and the broker's password file, CA bundle and client certificate and key.
 When one of them changes it logs which file, and the old and new leaf
 fingerprint, waits out this pod's splay, drains, and returns. **A rotated
 certificate is not an error, so the process exits 0.**
@@ -270,7 +190,7 @@ label carrying `serving` or `client`.
 `src/rotate.rs` was a near-byte-identical copy of `iam/src/rotate.rs`, with
 `gateway` carrying a third, which is the state ADR-0523 asked to be ended before
 it existed. What is left in this repository is `rotate::watch_set` — the one
-expression naming what a `task` reads at boot — and the two `Material`
+expression naming what `audit` reads at boot — and the two `Material`
 implementations that say which files its listener and its upstream each read.
 
 **That function is the point of the lift, not the de-duplication.** The set used
@@ -280,7 +200,7 @@ could be deleted and every test still passed. `main.rs` calls `watch_set` now an
 
 ## Installing
 
-Install task from the published OCI chart: `helm install task oci://ghcr.io/yadgarhq/charts/task --version <version>`. The release pins that chart to the image digest.
+Install audit from the published OCI chart: `helm install audit oci://ghcr.io/yadgarhq/charts/audit --version <version>`. The release pins that chart to the image digest.
 
 A checkout of `chart/` renders `image.tag: latest`, a moving tag. Use a checkout for development only.
 
@@ -288,49 +208,56 @@ A checkout of `chart/` renders `image.tag: latest`, a moving tag. Use a checkout
 
 ```bash
 make proto     # refresh the vendored protos from PROTO_VERSION (D70)
-cargo test     # the rules; they need no engine and no -db
+cargo test     # the rules; they need no engine, no audit-db and no broker
 ```
 
 `protoc` must be on `PATH` — types are generated, never hand-written (D16).
 
 ## Configuration
 
-| variable                                                 | required? — and what the chart renders                               |                                                                                                                                                                                                                                                                                                   |
-| -------------------------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AUDIT_DB_HOST` / `AUDIT_DB_PORT`                        | required — from `auditDb.host` / `auditDb.port`                      | the twin's headless Service                                                                                                                                                                                                                                                                       |
-| `LISTEN`                                                 | required — `0.0.0.0:50052`, matching the chart's `containerPort`     | the gRPC address this service binds                                                                                                                                                                                                                                                               |
-| `METRICS_LISTEN`                                         | required — `0.0.0.0:9090`                                            | the Prometheus endpoint (D67)                                                                                                                                                                                                                                                                     |
-| `LISTEN_MAX_CONCURRENT_STREAMS`                          | required, no default — from `server.limits.maxConcurrentStreams`     | HTTP/2 streams per connection (ADR-1006); 1..=10000                                                                                                                                                                                                                                               |
-| `LISTEN_KEEPALIVE_INTERVAL_SECS`                         | required, no default — from `server.limits.keepaliveIntervalSeconds` | idle-connection PING interval, seconds (ADR-1006); 1..=3600                                                                                                                                                                                                                                       |
-| `LISTEN_KEEPALIVE_TIMEOUT_SECS`                          | required, no default — from `server.limits.keepaliveTimeoutSeconds`  | PING timeout, seconds (ADR-1006); 1..=600 and below the interval                                                                                                                                                                                                                                  |
-| `LISTEN_MAX_HEADER_LIST_BYTES`                           | required, no default — from `server.limits.maxHeaderListBytes`       | largest HTTP/2 header list, bytes (ADR-1006); 1024..=1048576                                                                                                                                                                                                                                      |
-| `LISTEN_MAX_CONNECTION_AGE_SECS`                         | required, no default — from `server.limits.maxConnectionAgeSeconds`  | how long a connection lives before the server sends GOAWAY, in seconds (ADR-1006); 1..=86400. Read by `yadgar-lifecycle` from v0.4.0 on; older releases ignore it                                                                                                                                 |
-| `RUST_LOG`                                               | the binary falls back to `info` (an argued ADR-0569 exception)       | a DEFAULT, not `from_default_env`'s silence                                                                                                                                                                                                                                                       |
-| `LISTEN_TLS_ENABLED`                                     | required, no default (ADR-0845) — from `tls.enabled`                 | exactly `1` (TLS) or `0` (cleartext); absent or anything else refuses to boot                                                                                                                                                                                                                     |
-| `LISTEN_TLS_CERT_FILE`                                   | unset                                                                | PEM certificate this service PRESENTS                                                                                                                                                                                                                                                             |
-| `LISTEN_TLS_KEY_FILE`                                    | unset                                                                | its private key                                                                                                                                                                                                                                                                                   |
-| `LISTEN_TLS_CLIENT_AUTH`                                 | required, no default (ADR-0854) — from `tls.clientAuth`              | exactly `off`, `optional` or `required`: whether a CALLER's certificate is verified. Absent or anything else refuses to boot; `optional`/`required` with `LISTEN_TLS_ENABLED=0` refuses too                                                                                                       |
-| `LISTEN_TLS_CLIENT_CA_FILE`                              | required by `optional`/`required` — from `tls.clientCaSecret`        | PEM bundle a caller's certificate is VERIFIED against; read at boot and watched (ADR-0523). Ignored, with a warning, under `off`                                                                                                                                                                  |
-| `AUDIT_DB_TLS_ENABLED`                                   | unset                                                                | exactly `1` to dial `audit-db` over TLS                                                                                                                                                                                                                                                           |
-| `AUDIT_DB_TLS_CA_FILE`                                   | unset                                                                | PEM bundle `audit-db` is VERIFIED against                                                                                                                                                                                                                                                         |
-| `AUDIT_DB_TLS_DOMAIN`                                    | unset                                                                | only when the certificate names something else                                                                                                                                                                                                                                                    |
-| `AUDIT_DB_TLS_CLIENT_CERT_FILE`                          | unset                                                                | the certificate this service PRESENTS to `audit-db` — mutual TLS (ADR-0516)                                                                                                                                                                                                                       |
-| `AUDIT_DB_TLS_CLIENT_KEY_FILE`                           | unset                                                                | its private key. Both or neither: half an identity is refused at boot                                                                                                                                                                                                                             |
-| `TLS_ROTATION_POLL_SECS` / `TLS_ROTATION_SPLAY_MAX_SECS` | deleted (step 2b)                                                    | no longer an environment variable. This binary reads the rotation schedule from `yadgarhq/config`'s `shared.yaml` (`tlsRotation.pollSeconds` / `splayMaxSeconds`), mounted at `/etc/yadgar/config/shared/shared.yaml`. No compiled-in default: an absent or empty knob refuses to boot (ADR-0569) |
+| variable                                                         | required? — and what the chart renders                                                                                                  | meaning                                                                                                                                                                                                                                       |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AUDIT_DB_HOST` / `AUDIT_DB_PORT`                                | required — from `auditDb.host` / `auditDb.port`                                                                                         | the twin's headless Service                                                                                                                                                                                                                   |
+| `AUDIT_DB_REQUEST_TIMEOUT_SECONDS`                               | required, no default — from `auditDb.requestTimeoutSeconds` (14)                                                                        | how long one request to `audit-db` waits for a peer that is connected and never replies (ADR-0925); the chart bounds it to 14..=59. Absent, empty, not a whole number or out of range refuses the boot, naming the variable and the chart key |
+| `AUDIT_DB_TLS_ENABLED`                                           | required, no default (ADR-0845) — from `auditDb.tls.enabled`                                                                            | exactly `1` (dial `audit-db` over TLS) or `0` (cleartext); absent or anything else refuses to boot                                                                                                                                            |
+| `AUDIT_DB_TLS_CA_FILE`                                           | required when `AUDIT_DB_TLS_ENABLED=1` — from `auditDb.tls.caSecret`                                                                    | PEM bundle `audit-db` is VERIFIED against                                                                                                                                                                                                     |
+| `AUDIT_DB_TLS_DOMAIN`                                            | optional — from `auditDb.tls.domain`                                                                                                    | only when the certificate names something else                                                                                                                                                                                                |
+| `AUDIT_DB_TLS_CLIENT_CERT_FILE` / `AUDIT_DB_TLS_CLIENT_KEY_FILE` | optional — rendered when `auditDb.tls.enabled` is true and `auditDb.tls.clientCertSecret` names a Secret                                | the certificate and key this service PRESENTS to `audit-db` — mutual TLS (ADR-0516). Both or neither: half an identity is refused at boot                                                                                                     |
+| `NATS_URL`                                                       | required, no default — from `nats.url`                                                                                                  | the broker's URL. With `NATS_TLS_ENABLED=1` the broker's certificate is verified against the host in this URL                                                                                                                                 |
+| `NATS_USER`                                                      | required, no default — from `nats.user`                                                                                                 | the broker account this service authenticates as                                                                                                                                                                                              |
+| `NATS_PASSWORD_FILE`                                             | required, no default — `/var/run/secrets/nats/password`, from `nats.passwordSecret` and `nats.passwordSecretKey`                        | a mounted Secret holding the account's password, read at boot and watched (ADR-0523). An unreadable file refuses to boot                                                                                                                      |
+| `NATS_TLS_ENABLED`                                               | required, no default (ADR-0845) — from `nats.tls.enabled`                                                                               | exactly `1` (TLS) or `0` (cleartext); absent or anything else refuses to boot                                                                                                                                                                 |
+| `NATS_TLS_CA_FILE`                                               | required when `NATS_TLS_ENABLED=1` — from `nats.tls.caSecret` and `nats.tls.caSecretKey`                                                | PEM bundle the broker is VERIFIED against; a file with no certificate refuses to boot                                                                                                                                                         |
+| `NATS_TLS_CLIENT_CERT_FILE` / `NATS_TLS_CLIENT_KEY_FILE`         | optional — rendered when `nats.tls.enabled` is true and `auditDb.tls.clientCertSecret` names a Secret (there is no `nats.*` key for it) | the certificate and key this service PRESENTS to the broker; the same leaf it presents to `audit-db`. Both or neither: half an identity is refused at boot                                                                                    |
+| `NATS_TLS_DOMAIN`                                                | refused when `NATS_TLS_ENABLED=1` and it is set; ignored when `0`. The chart never renders it.                                          | the broker hop cannot honour a name override, so the binary refuses to boot when it is set under TLS                                                                                                                                          |
+| `LISTEN`                                                         | required — `0.0.0.0:50052`, matching the chart's `containerPort`                                                                        | the gRPC address this service binds                                                                                                                                                                                                           |
+| `METRICS_LISTEN`                                                 | required — `0.0.0.0:9090`                                                                                                               | the Prometheus endpoint (D67)                                                                                                                                                                                                                 |
+| `LISTEN_MAX_CONCURRENT_STREAMS`                                  | required, no default — from `server.limits.maxConcurrentStreams`                                                                        | HTTP/2 streams per connection (ADR-1006); 1..=10000                                                                                                                                                                                           |
+| `LISTEN_KEEPALIVE_INTERVAL_SECS`                                 | required, no default — from `server.limits.keepaliveIntervalSeconds`                                                                    | idle-connection PING interval, seconds (ADR-1006); 1..=3600                                                                                                                                                                                   |
+| `LISTEN_KEEPALIVE_TIMEOUT_SECS`                                  | required, no default — from `server.limits.keepaliveTimeoutSeconds`                                                                     | PING timeout, seconds (ADR-1006); 1..=600 and below the interval                                                                                                                                                                              |
+| `LISTEN_MAX_HEADER_LIST_BYTES`                                   | required, no default — from `server.limits.maxHeaderListBytes`                                                                          | largest HTTP/2 header list, bytes (ADR-1006); 1024..=1048576                                                                                                                                                                                  |
+| `LISTEN_MAX_CONNECTION_AGE_SECS`                                 | required, no default — from `server.limits.maxConnectionAgeSeconds`                                                                     | how long a connection lives before the server sends GOAWAY, in seconds (ADR-1006); 1..=86400. Read by `yadgar-lifecycle` from v0.4.0 on; older releases ignore it                                                                             |
+| `LISTEN_TLS_ENABLED`                                             | required, no default (ADR-0845) — from `tls.enabled`                                                                                    | exactly `1` (TLS) or `0` (cleartext); absent or anything else refuses to boot                                                                                                                                                                 |
+| `LISTEN_TLS_CERT_FILE` / `LISTEN_TLS_KEY_FILE`                   | rendered when `tls.enabled` is true                                                                                                     | PEM certificate this service PRESENTS, and its private key                                                                                                                                                                                    |
+| `LISTEN_TLS_CLIENT_AUTH`                                         | required, no default (ADR-0854) — from `tls.clientAuth`                                                                                 | exactly `off`, `optional` or `required`: whether a CALLER's certificate is verified. Absent or anything else refuses to boot; `optional`/`required` with `LISTEN_TLS_ENABLED=0` refuses too                                                   |
+| `LISTEN_TLS_CLIENT_CA_FILE`                                      | required by `optional`/`required` — from `tls.clientCaSecret`                                                                           | PEM bundle a caller's certificate is VERIFIED against; read at boot and watched (ADR-0523). Ignored, with a warning, under `off`                                                                                                              |
+| `RUST_LOG`                                                       | optional — the binary falls back to `info` (an argued ADR-0569 exception)                                                               | a DEFAULT, not `from_default_env`'s silence                                                                                                                                                                                                   |
+
+The rotation schedule is not an environment variable. This binary reads it from `yadgarhq/config`'s `shared.yaml` (`tlsRotation.pollSeconds` / `splayMaxSeconds`), mounted at `/etc/yadgar/config/shared/shared.yaml`. It has no compiled-in default: an absent or empty knob refuses to boot (ADR-0569).
 
 **Three directions, and the prefix says which.** `LISTEN_TLS_*` configures the
 listener — `LISTEN` is already the variable naming the address it binds.
-`AUDIT_DB_TLS_*` configures the dial, and a dial is named for the upstream it
-reaches. Within the dial, `AUDIT_DB_TLS_CA_FILE` is how this service VERIFIES
-`audit-db` and `AUDIT_DB_TLS_CLIENT_*` is what it PRESENTS to `audit-db` — the same
-word, opposite directions. The rule holds across every service: `iam` reads
-`LISTEN_TLS_*` and `IAM_DB_TLS_*`.
+`AUDIT_DB_TLS_*` configures the dial to `audit-db`, and `NATS_TLS_*` configures
+the dial to the broker. A dial is named for the upstream it reaches. Within a
+dial, `*_TLS_CA_FILE` is how this service VERIFIES the upstream and
+`*_TLS_CLIENT_*` is what it PRESENTS to it — the same word, opposite
+directions. The rule holds across every service: `iam` reads `LISTEN_TLS_*` and
+`IAM_DB_TLS_*`.
 
-Both groups are **opt-in and off**, and every enable flag is exactly the string
-`1` — a permissive parse is how a setting meant to be off ends up on, and how a
-revert lever stops moving. A flag that is on with a file that is missing,
-unreadable or unusable **refuses the boot naming the file**. It never falls back
-to cleartext.
+Every enable flag has no default and is exactly the string `1` or `0`, so an
+absent or mistyped flag refuses the boot rather than meaning "off" (ADR-0845). A
+flag that is on with a file that is missing, unreadable or unusable **refuses the
+boot naming the file**. It never falls back to cleartext.
 
 `RUST_LOG` is listed because the default is this binary's own, not the library's:
 `EnvFilter::from_default_env()` with `RUST_LOG` unset enables NOTHING, and a

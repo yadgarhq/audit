@@ -222,12 +222,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // `yadgarhq/config` renders into the `shared` ConfigMap, mounted at
     // `/etc/yadgar/config/shared/shared.yaml`. There is no compiled-in default
     // behind it any more: an absent, empty, or half-written document refuses the
-    // boot and names the file. The chart still sets TLS_ROTATION_POLL_SECS and
-    // TLS_ROTATION_SPLAY_MAX_SECS — this binary no longer reads either, but they
-    // stay so a rollout that lands this chart before this binary's digest still
-    // resolves a schedule on the old one. The runbook is `yadgarhq/deploy`'s
-    // MIGRATION_NOTES.md, steps 2a and 2b — NOT this repository's, which has no
-    // such section.
+    // boot and names the file. This binary reads no TLS_ROTATION_POLL_SECS or
+    // TLS_ROTATION_SPLAY_MAX_SECS, and this chart renders neither.
     let config = rotate::Configuration::mounted();
 
     // THE WATCH SET, ASSEMBLED FROM THE RESOLVED CONFIGURATION AND BEFORE THE
