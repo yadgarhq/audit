@@ -113,28 +113,53 @@ impl Broker {
         std::fs::write(dir.join("nats.conf"), CONFIG).unwrap();
         std::fs::write(dir.join("audit-password"), format!("{AUDIT_PASSWORD}\n")).unwrap();
         let name = unique("nats");
-        let out = Command::new("docker")
-            .args(["run", "-d", "--name", &name, "-p", "127.0.0.1::4222"])
-            .args(["-v", &format!("{}:/certs:ro", dir.display())])
-            .args([IMAGE, "-c", "/certs/nats.conf"])
-            .output()
-            .unwrap_or_else(|e| {
-                panic!(
-                    "docker could not be run ({e}). This suite stands a real nats-server up \
-                     and FAILS rather than skips without one."
-                )
-            });
+        // Constructed before any docker call, so a container that was created
+        // and then failed to start is still removed on drop.
         let mut broker = Self {
             name,
             port: 0,
             dir,
             issuer,
         };
-        assert!(
-            out.status.success(),
-            "docker run failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        // CREATE, COPY, START rather than `run -v`: the files are copied into
+        // the container, so no host path is shared with it (the workstation
+        // shim refuses bind mounts; same as yadgarhq/iam `tests/nats_tls.rs`,
+        // iam#235 merge 6172899, from iam `src/relay/tests.rs`, 93cba02).
+        let steps: [Vec<String>; 3] = [
+            vec![
+                "create".into(),
+                "--name".into(),
+                broker.name.clone(),
+                "-p".into(),
+                "127.0.0.1::4222".into(),
+                IMAGE.into(),
+                "-c".into(),
+                "/certs/nats.conf".into(),
+            ],
+            vec![
+                "cp".into(),
+                format!("{}/.", broker.dir.display()),
+                format!("{}:/certs", broker.name),
+            ],
+            vec!["start".into(), broker.name.clone()],
+        ];
+        for args in steps {
+            let out = Command::new("docker")
+                .args(&args)
+                .output()
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "docker could not be run ({e}). This suite stands a real nats-server up \
+                         and FAILS rather than skips without one."
+                    )
+                });
+            assert!(
+                out.status.success(),
+                "docker {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         broker.port = broker.published_port();
         broker.wait_until_ready();
         broker
