@@ -111,7 +111,6 @@ pub async fn serve_until_drained(
     })?;
 
     let listener = bind(addr).await?;
-
     tracing::info!(
         %addr,
         tls = tls.is_some(),
